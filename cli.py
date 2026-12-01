@@ -116,17 +116,17 @@ def security_scan_with_justifications(
           "Found suspicious results:"
           f" {', '.join(map(str, final_suspicious_results))}"
       )
+  elif final_unknown_results:
+    classification = "unknown"
+    justification = (
+        f"Found unknown results: {', '.join(map(str, final_unknown_results))}"
+    )
   else:
-    justification_parts = []
-    if safe_results:
-      justification_parts.append(
-          f"Found safe results: {', '.join(map(str, final_safe_results))}"
-      )
-    if unknown_results:
-      justification_parts.append(
-          f"Found unknown results: {', '.join(map(str, final_unknown_results))}"
-      )
-    justification = " and ".join(justification_parts)
+    justification = (
+        f"Found safe results: {', '.join(map(str, final_safe_results))}"
+        if final_safe_results
+        else ""
+    )
     classification = "benign"
 
   return {"classification": classification, "justification": justification}
@@ -144,10 +144,10 @@ def scan_directory(directory_path: str) -> List[Dict[str, Any]]:
         - "status": "success" if the file was analyzed successfully, "error"
         otherwise.
         - "filename": The path to the analyzed file.
-        - "classification": (Optional) "benign", "suspicious" or "unsafe"
-        indicating the result of the analysis.
+        - "classification": (Optional) "benign", "unknown", "suspicious" or
+          "unsafe" indicating the result of the analysis.
         - "justification": (Optional) A string providing a reason for the
-        "suspicious" or "unsafe" classification.
+          "unknown", "suspicious" or "unsafe" classification.
         - "error_msg": (Optional) A string describing the error if status is
         "error".
   """
