@@ -20,6 +20,7 @@ import dataclasses
 import functools
 import importlib
 import io
+import itertools
 import logging as std_logging
 import math
 import mmap
@@ -353,6 +354,18 @@ def generate_ops(
         pass
 
 
+class _SkippedBytes(bytes):
+  """`bytes` subclass marking a skipped `BINBYTES` stream span."""
+
+  span: tuple[int, int] = (0, 0)
+
+
+class _SkippedByteArray(bytearray):
+  """`bytearray` subclass marking a skipped `BYTEARRAY8` span."""
+
+  span: tuple[int, int] = (0, 0)
+
+
 class SaferUnpickler(picklemagic.SafeUnpickler):
   """Subclass of SafeUnpickler to optimize state checking during BUILD.
 
@@ -378,6 +391,9 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
     """
     super().__init__(file, *args, **kwargs)
     self._raw_stream = file
+    self._scanned_span_cache: dict[
+        tuple[int, int], tuple[utils.Classification, str] | None
+    ] = {}
 
     original_file_readline = self._file_readline
 
@@ -399,6 +415,7 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
     self.dispatch[pickle.BINBYTES[0]] = self._load_binbytes_fast
     self.dispatch[pickle.BINBYTES8[0]] = self._load_binbytes8_fast
     self.dispatch[pickle.BYTEARRAY8[0]] = self._load_bytearray8_fast
+    self.dispatch[pickle.READONLY_BUFFER[0]] = self._load_readonly_buffer_fast
 
   def _skip_or_read_bytes(
       self, length: int, as_bytearray: bool = False
@@ -427,7 +444,7 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
     unframer = getattr(self, "_unframer", None)
     current_frame = getattr(unframer, "current_frame", None)
     if (
-        length > 4096
+        length > constants.BINBYTES_SKIP_THRESHOLD
         and current_frame is None
         and hasattr(self._raw_stream, "seek")
         and hasattr(self._raw_stream, "tell")
@@ -440,7 +457,9 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
         raise EOFError("Truncated binary payload in pickle stream")
 
       self._raw_stream.seek(cur_pos + length)
-      self.append(bytearray() if as_bytearray else b"")
+      placeholder = _SkippedByteArray() if as_bytearray else _SkippedBytes()
+      placeholder.span = (cur_pos, length)
+      self.append(placeholder)
       return
 
     data = self.read(length)
@@ -493,6 +512,17 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
         struct.unpack("<Q", self.read(8))[0], as_bytearray=True
     )
 
+  def _load_readonly_buffer_fast(self, *unused_args: Any) -> None:
+    """Preserves skipped-span tracking across Protocol 5 `READONLY_BUFFER`."""
+    buf = self.stack[-1]
+    if isinstance(buf, _SkippedByteArray):
+      readonly_placeholder = _SkippedBytes()
+      readonly_placeholder.span = buf.span
+      self.stack[-1] = readonly_placeholder
+      return
+
+    super().load_readonly_buffer()
+
   def load_build(self, *unused_args: Any) -> None:
     """Validates and applies the `BUILD` opcode within the unpickler sandbox.
 
@@ -509,6 +539,7 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
     if len(self.stack) >= 2:
       state = self.stack[-1]
       inst = self.stack[-2]
+      self._inspect_callable_byte_args(inst, state)
       if self._state_contains_fake_class(state, only_suspicious=True):
         self.has_blocked_unsafe_build_instr = True
         self.stack.pop()
@@ -542,6 +573,167 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
 
     super().load_build(*unused_args)
 
+  @staticmethod
+  def _collect_byte_payloads(
+      value: Any,
+  ) -> tuple[list[tuple[int, int]], list[bytes | bytearray], bool]:
+    """Collects skipped stream spans and inline byte buffers inside `value`."""
+    spans: dict[tuple[int, int], None] = {}
+    inline_buffers: list[bytes | bytearray] = []
+    visited: set[int] = set()
+    depth_exceeded = False
+    work: list[tuple[Any, int]] = [(value, 0)]
+
+    while work:
+      item, depth = work.pop()
+      if isinstance(item, memoryview):
+        if not isinstance(item.obj, (_SkippedBytes, _SkippedByteArray)):
+          if item.nbytes >= 5:
+            inline_buffers.append(item.tobytes())
+          continue
+        item = item.obj
+
+      if isinstance(item, (_SkippedBytes, _SkippedByteArray)):
+        spans[item.span] = None
+        continue
+
+      if isinstance(item, (bytes, bytearray)):
+        if len(item) >= 5:
+          inline_buffers.append(item)
+        continue
+
+      is_container = isinstance(item, (tuple, list, set, frozenset, dict))
+      is_fake_instance = isinstance(item, picklemagic.FakeClass)
+      if not is_container and not is_fake_instance:
+        continue
+
+      if depth >= 64:
+        depth_exceeded = True
+        continue
+
+      obj_id = id(item)
+      if obj_id in visited:
+        continue
+      visited.add(obj_id)
+
+      if isinstance(item, dict):
+        children = (*item.keys(), *item.values())
+      elif is_fake_instance:
+        instance_dict = getattr(item, "__dict__", None)
+        children = (
+            (*instance_dict.keys(), *instance_dict.values())
+            if isinstance(instance_dict, dict)
+            else ()
+        )
+      else:
+        children = item
+
+      for child in children:
+        work.append((child, depth + 1))
+
+    return list(spans), inline_buffers, depth_exceeded
+
+  @staticmethod
+  def _should_scan_callable_byte_args(func: Any) -> bool:
+    """Checks if `func` warrants byte-argument inline payload scanning."""
+    if SaferUnpickler._is_builtin_str_callable(func):
+      return True
+
+    target = func.__class__ if isinstance(func, picklemagic.FakeClass) else func
+    module_name = getattr(target, "__module__", "") or ""
+    attr_name = getattr(target, "__name__", "") or ""
+    if not attr_name:
+      return False
+
+    symbol = f"{module_name}.{attr_name}" if module_name else attr_name
+    classification = utils.classify_symbol(symbol)
+    return classification in (
+        utils.Classification.UNSAFE,
+        utils.Classification.SUSPICIOUS,
+    )
+
+  @staticmethod
+  def _is_builtin_str_callable(func: Any) -> bool:
+    """Checks if `func` is `builtins.str` or its sandbox `FakeClassType`."""
+    if func is str:
+      return True
+    if not isinstance(func, picklemagic.FakeClassType):
+      return False
+
+    func_name = getattr(func, "__name__", "")
+    func_module = getattr(func, "__module__", "")
+    is_builtin_module = func_module in ("builtins", "__builtin__", "")
+    return func_name == "str" and is_builtin_module
+
+  @staticmethod
+  def _is_str_bytes_decode(func: Any, args: Any, kwargs: Any = None) -> bool:
+    """Checks if `func(args, kwargs)` decodes raw bytes into a Python `str`."""
+    if not SaferUnpickler._is_builtin_str_callable(func):
+      return False
+
+    has_positional_encoding = isinstance(args, (tuple, list)) and len(args) >= 2
+    has_keyword_encoding = isinstance(kwargs, dict) and (
+        "encoding" in kwargs or "errors" in kwargs
+    )
+    return has_positional_encoding or has_keyword_encoding
+
+  def _scan_skipped_span(
+      self, span: tuple[int, int]
+  ) -> tuple[utils.Classification, str] | None:
+    """Scans a skipped stream span once and caches the verdict."""
+    if span not in self._scanned_span_cache:
+      self._scanned_span_cache[span] = utils.scan_stream_range_for_unsafe_bytes(
+          self._raw_stream, span[0], span[1]
+      )
+    return self._scanned_span_cache[span]
+
+  def _inspect_callable_byte_args(
+      self, func: Any, args: Any, kwargs: Any = None
+  ) -> None:
+    """Scans byte arguments passed to `REDUCE`/`NEWOBJ*`/`OBJ`/`INST`/`BUILD`."""
+    is_str_bytes_decode = self._is_str_bytes_decode(func, args, kwargs)
+
+    if self._should_scan_callable_byte_args(func):
+      logger = std_logging.getLogger("corrupy.picklemagic")
+      targets = (args, kwargs) if kwargs is not None else args
+      spans, inline_buffers, depth_exceeded = self._collect_byte_payloads(
+          targets
+      )
+      if depth_exceeded:
+        self.has_blocked_unsafe_build_instr = True
+
+      candidates = itertools.chain(
+          map(self._scan_skipped_span, spans),
+          map(utils.find_unsafe_inline_bytes_pattern, inline_buffers),
+      )
+      for match in candidates:
+        if match is None:
+          continue
+        match_cls, pattern = match
+        logger.warning(
+            "%s inline payload detected: %s",
+            match_cls.value.capitalize(),
+            pattern,
+        )
+        self.has_blocked_unsafe_build_instr = True
+        if match_cls == utils.Classification.UNSAFE:
+          break
+
+    if is_str_bytes_decode:
+      self.has_blocked_unsafe_build_instr = True
+
+  def _instantiate(self, klass: Any, args: Any) -> None:
+    """Inspects byte payloads before sandbox `OBJ`/`INST` instantiation."""
+    self._inspect_callable_byte_args(klass, args)
+    super()._instantiate(klass, args)
+
+  def _instantiate_newobj(
+      self, cls: Any, args: Any, kwargs: Any = None
+  ) -> None:
+    """Inspects byte payloads before sandbox `NEWOBJ`/`NEWOBJ_EX`."""
+    self._inspect_callable_byte_args(cls, args, kwargs)
+    super()._instantiate_newobj(cls, args, kwargs)
+
   def load_reduce(self, *unused_args: Any) -> None:
     """Executes the `REDUCE` opcode safely within the `picklemagic` sandbox.
 
@@ -562,6 +754,8 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
 
     if self._state_contains_fake_class(args, only_suspicious=True):
       self.has_blocked_unsafe_build_instr = True
+
+    self._inspect_callable_byte_args(func, args)
 
     try:
       stack[-1] = func(*args)

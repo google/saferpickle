@@ -132,6 +132,7 @@ PICKLEMAGIC_PATTERNS = [
 ]
 
 _WHITESPACE_NORMALIZE_RE = re.compile(r"[ \t]+")
+_BYTES_WHITESPACE_NORMALIZE_RE = re.compile(rb"\s+")
 _BINARY_BYTES_HEX_RE = re.compile(
     r"bytearray\(b(?:'[^']*\\x[^']*'|\"[^\"]*\\x[^\"]*\")\)"
     r"|b(?:'[^']*\\x[^']*'|\"[^\"]*\\x[^\"]*\")"
@@ -3410,6 +3411,82 @@ def _parse_and_process_pattern(
   return True
 
 
+def find_unsafe_inline_bytes_pattern(
+    data: bytes | bytearray,
+) -> tuple[Classification, str] | None:
+  """Returns the highest-severity inline code or dunder pattern in `data`.
+
+  Args:
+    data: Raw byte slice to inspect.
+
+  Returns:
+    A `(Classification, matched_pattern)` tuple, or None if clean.
+  """
+  if len(data) < 5:
+    return None
+
+  normalized_data = _BYTES_WHITESPACE_NORMALIZE_RE.sub(
+      b" ", bytes(data).lower()
+  )
+
+  for classification, patterns in (
+      (Classification.UNSAFE, constants.UNSAFE_INLINE_BYTE_PATTERNS),
+      (Classification.SUSPICIOUS, constants.SUSPICIOUS_INLINE_BYTE_PATTERNS),
+  ):
+    for pattern in patterns:
+      if pattern in normalized_data:
+        return classification, pattern.decode("ascii")
+
+  return None
+
+
+def scan_stream_range_for_unsafe_bytes(
+    stream: Any, start: int, length: int
+) -> tuple[Classification, str] | None:
+  """Scans `[start, start + length)` in `stream` in bounded chunks.
+
+  Args:
+    stream: Seekable binary stream containing the skipped byte payload.
+    start: Starting byte offset of the payload in `stream`.
+    length: Byte length of the payload to scan.
+
+  Returns:
+    A `(Classification, matched_pattern)` tuple for the highest-severity
+    pattern found across the range, or None if clean or unreadable.
+  """
+  original_pos = get_stream_pos(stream)
+  if original_pos is None:
+    return Classification.SUSPICIOUS, "unreadable_skipped_bytes"
+
+  suspicious_match: tuple[Classification, str] | None = None
+  try:
+    stream.seek(start)
+    remaining = length
+    overlap_tail = b""
+
+    while remaining > 0:
+      chunk = stream.read(min(remaining, constants.BINBYTES_SCAN_CHUNK_SIZE))
+      if not chunk:
+        break
+      remaining -= len(chunk)
+
+      window = overlap_tail + chunk
+      match = find_unsafe_inline_bytes_pattern(window)
+      if match is not None:
+        if match[0] == Classification.UNSAFE:
+          return match
+        if suspicious_match is None:
+          suspicious_match = match
+
+      overlap_tail = window[-constants.BINBYTES_SCAN_OVERLAP :]
+  except (OSError, AttributeError, io.UnsupportedOperation):
+    return Classification.SUSPICIOUS, "unreadable_skipped_bytes"
+  finally:
+    safe_seek(stream, original_pos)
+
+  return suspicious_match
+
+
 def _is_valid_dotted_log_symbol(symbol: str) -> bool:
   """Checks whether a symbol extracted from a log prefix is a valid dotted path.
 
@@ -3474,6 +3551,19 @@ def categorize_picklemagic(
           if "." in full_name:
             results[Classification.UNSAFE].add(full_name.split(".", 1)[0])
         continue
+
+    if clean_line.startswith((
+        "Unsafe inline payload detected:",
+        "Suspicious inline payload detected:",
+    )):
+      cls = (
+          Classification.UNSAFE
+          if clean_line.startswith("Unsafe")
+          else Classification.SUSPICIOUS
+      )
+      if matched_pattern := clean_line.partition(":")[2].strip():
+        results[cls].add(matched_pattern)
+      continue
 
     if clean_line.startswith("Unknown module/class imported:"):
       full_name = clean_line.removeprefix(

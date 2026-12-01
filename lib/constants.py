@@ -124,6 +124,7 @@ UNSAFE_STRINGS: FrozenSet[str] = frozenset([
     "importlib",
     "io.open",
     "itemgetter",
+    "jinja2",
     "joblib",
     "load_module",
     "lzma.open",
@@ -259,6 +260,7 @@ UNSAFE_ROOT_PACKAGES: FrozenSet[str] = frozenset([
     "idlelib",
     "imp",
     "importlib",
+    "jinja2",
     "joblib",
     "joblib_copy",
     "lib2to3",
@@ -681,6 +683,20 @@ UNSAFE_INLINE_PATTERNS: FrozenSet[str] = frozenset({
     ".http.",
     ".subprocess.",
 })
+
+UNSAFE_INLINE_BYTE_PATTERNS: tuple[bytes, ...] = tuple(
+    sorted(pattern.encode("ascii") for pattern in UNSAFE_INLINE_PATTERNS)
+)
+
+SUSPICIOUS_INLINE_BYTE_PATTERNS: tuple[bytes, ...] = (
+    b"__builtins__",
+    b"__globals__",
+    b"__subclasses__",
+)
+
+BINBYTES_SKIP_THRESHOLD = 4096
+BINBYTES_SCAN_CHUNK_SIZE = 65536
+BINBYTES_SCAN_OVERLAP = 128
 
 DANGEROUS_EXEC_MODULES: FrozenSet[str] = frozenset({
     "_ctypes",
