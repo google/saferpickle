@@ -102,7 +102,7 @@ def get_stream_pos(stream: Any) -> Optional[int]:
 
 def safe_seek(stream: Any, position: Optional[int]) -> None:
   """Restores `stream` to `position` if seekable."""
-  if position is None or not hasattr(stream, "seek"):
+  if position is None or not is_seekable_stream(stream):
     return
   try:
     stream.seek(position)

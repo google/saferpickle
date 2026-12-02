@@ -37,6 +37,10 @@ class _ConfigStore:
       self._parsed_section = None
       self._cache = {}
 
+  def get_path(self) -> Optional[str]:
+    """Returns the currently configured JSON file path, if any."""
+    return self._config_path
+
   def _load_section_locked(self) -> dict[str, Any]:
     """Parses and caches the `safer_pickle` section while holding `_lock`."""
     if self._parsed_section is not None:
@@ -115,6 +119,11 @@ _CONFIG_STORE = _ConfigStore()
 def set_config_path(path: Optional[str]) -> None:
   """Sets the path for the configuration file and resets the cache."""
   _CONFIG_STORE.set_path(path)
+
+
+def get_config_path() -> Optional[str]:
+  """Returns the currently configured JSON file path, if any."""
+  return _CONFIG_STORE.get_path()
 
 
 def get_allow_list() -> frozenset[str]:

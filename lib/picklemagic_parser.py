@@ -24,14 +24,13 @@ from lib import constants
 from lib import symbol_classifier
 from lib import utils
 
-PICKLEMAGIC_PATTERNS: tuple[tuple[str, re.Pattern[str], bool], ...] = (
+PICKLEMAGIC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "FakeWarning.__new__",
         re.compile(
             r"FakeWarning\.__new__ called on <class '(?P<class_name>.*?)'> with"
             r" args=(?P<args>.*), kwargs=(?P<kwargs>.*)"
         ),
-        False,
     ),
     (
         "FakeWarning.__setstate__",
@@ -39,7 +38,6 @@ PICKLEMAGIC_PATTERNS: tuple[tuple[str, re.Pattern[str], bool], ...] = (
             r"FakeWarning\.__setstate__ called on <class '(?P<class_name>.*?)'>"
             r" with unexpected state=(?P<state>.*)"
         ),
-        True,
     ),
     (
         "FakeClass.__getattr__",
@@ -47,7 +45,6 @@ PICKLEMAGIC_PATTERNS: tuple[tuple[str, re.Pattern[str], bool], ...] = (
             r"FakeClass\.__getattr__ called on <class '(?P<class_name>.*?)'>"
             r" with name=(?P<attr_name>.*)"
         ),
-        False,
     ),
     (
         "FakeClass method",
@@ -56,7 +53,6 @@ PICKLEMAGIC_PATTERNS: tuple[tuple[str, re.Pattern[str], bool], ...] = (
             r" '(?P<class_name>.*?)'> with args=(?P<args>.*),"
             r" kwargs=(?P<kwargs>.*)"
         ),
-        False,
     ),
     (
         "FakeClass.__call__",
@@ -64,7 +60,6 @@ PICKLEMAGIC_PATTERNS: tuple[tuple[str, re.Pattern[str], bool], ...] = (
             r"FakeClass\.__call__ called on <class '(?P<class_name>.*?)'> with"
             r" args=(?P<args>.*), kwargs=(?P<kwargs>.*)"
         ),
-        False,
     ),
     (
         "FakeModule.__getattr__",
@@ -72,7 +67,6 @@ PICKLEMAGIC_PATTERNS: tuple[tuple[str, re.Pattern[str], bool], ...] = (
             r"FakeModule\.__getattr__ called on (?P<module_name>.*?) with"
             r" name=(?P<attr_name>.*)"
         ),
-        False,
     ),
     (
         "Failed to ",
@@ -80,7 +74,6 @@ PICKLEMAGIC_PATTERNS: tuple[tuple[str, re.Pattern[str], bool], ...] = (
             r"Failed to (?:reduce|set state|newobj|newobj_ex|instantiate)"
             r" <class '(?P<class_name>.*?)'> with (?P<args>.*?):"
         ),
-        False,
     ),
 )
 
@@ -141,11 +134,11 @@ def is_potentially_dangerous_literal(operand: str) -> bool:
       "CodeType",
       "_builtin_type",
       "_make_function",
-      "__builtin__.",
+      "__builtin__",
   ) or (
-      operand.startswith("__")
-      and operand.endswith("__")
-      and operand in constants.SUSPICIOUS_STRINGS
+      operand != "__main__"
+      and utils.is_dunder_or_introspection_attr(operand)
+      and operand not in constants.SAFE_METADATA_ATTRIBUTES
   ):
     return True
 
@@ -155,12 +148,16 @@ def is_potentially_dangerous_literal(operand: str) -> bool:
   if not all(part.isidentifier() for part in operand_parts):
     return False
 
-  for part in operand_parts:
-    is_dunder = part.startswith("__") and part.endswith("__")
-    if is_dunder and (
-        part in constants.SUSPICIOUS_STRINGS or part in constants.UNSAFE_STRINGS
-    ):
-      return True
+  has_dangerous_dunder_or_attr = any(
+      utils.is_dunder_or_introspection_attr(part) for part in operand_parts
+  )
+  is_safe_terminal_metadata = operand_parts[
+      -1
+  ] in constants.SAFE_METADATA_ATTRIBUTES and not any(
+      utils.is_dunder_or_introspection_attr(part) for part in operand_parts[:-1]
+  )
+  if has_dangerous_dunder_or_attr and not is_safe_terminal_metadata:
+    return True
 
   has_exec_mod = any(
       part in constants.DANGEROUS_EXEC_MODULES for part in operand_parts[:-1]
@@ -211,7 +208,6 @@ def _parse_and_process_pattern(
     line: str,
     pattern: re.Pattern[str],
     register_item: Callable[..., None],
-    is_suspicious_override: bool = False,
 ) -> bool:
   """Parses a `picklemagic` log line against `pattern` and registers symbols."""
   match = pattern.search(line)
@@ -230,12 +226,7 @@ def _parse_and_process_pattern(
   if class_name:
     normalized_class = utils.normalize_corrupy_symbol(class_name)
     is_internal = normalized_class in constants.INTERNAL_FAKE_WARNING_CLASSES
-    register_item(
-        normalized_class,
-        utils.Classification.SUSPICIOUS
-        if (is_suspicious_override and not is_internal)
-        else None,
-    )
+    register_item(normalized_class)
     if method_name:
       register_item(
           method_name if is_internal else f"{normalized_class}.{method_name}"
@@ -262,12 +253,14 @@ def _parse_and_process_pattern(
         utils.Classification.UNSAFE,
         utils.Classification.SUSPICIOUS,
     )
-    for group in _COMBINED_ARGS_TOKEN_RE.findall(combined_args):
-      for token in group:
-        token = token.strip(".")
-        if token and not _HEX_TOKEN_PREFIX_RE.match(token):
-          if is_risky_target or is_potentially_dangerous_literal(token):
-            register_item(token, allow_unknown=False)
+    for regex_group in _COMBINED_ARGS_TOKEN_RE.findall(combined_args):
+      for candidate_token in regex_group:
+        candidate_token = candidate_token.strip(".")
+        if candidate_token and not _HEX_TOKEN_PREFIX_RE.match(candidate_token):
+          if is_risky_target or is_potentially_dangerous_literal(
+              candidate_token
+          ):
+            register_item(candidate_token, allow_unknown=False)
 
   return True
 
@@ -380,19 +373,14 @@ def categorize_picklemagic(
 
   def register_item(
       item: str,
-      override: utils.Classification | None = None,
+      *,
       allow_unknown: bool = True,
-  ):
-    base_cls = symbol_classifier.classify_symbol(item) if item else None
-    cls = (
-        override
-        if (override is not None and base_cls == utils.Classification.UNKNOWN)
-        else base_cls
-    )
-    if cls is not None and (
-        allow_unknown or cls != utils.Classification.UNKNOWN
+  ) -> None:
+    classification = symbol_classifier.classify_symbol(item) if item else None
+    if classification is not None and (
+        allow_unknown or classification != utils.Classification.UNKNOWN
     ):
-      results[cls].add(item)
+      results[classification].add(item)
 
   lines = filtered_output.getvalue().split("\n")
   for line in lines:
@@ -400,6 +388,12 @@ def categorize_picklemagic(
       continue
 
     clean_line = line.removeprefix("WARNING:picklemagic:")
+    if clean_line.startswith("Safe module/class imported:"):
+      full_name = clean_line.removeprefix("Safe module/class imported:").strip()
+      if _is_valid_dotted_log_symbol(full_name):
+        results[utils.Classification.SAFE].add(full_name)
+        continue
+
     if clean_line.startswith("Unsafe module/class invoked:"):
       full_name = clean_line.removeprefix(
           "Unsafe module/class invoked:"
@@ -435,18 +429,18 @@ def categorize_picklemagic(
         register_item(full_name)
         continue
 
-    for keyword, pattern, is_override in PICKLEMAGIC_PATTERNS:
+    for keyword, pattern in PICKLEMAGIC_PATTERNS:
       if keyword in line and _parse_and_process_pattern(
           line,
           pattern,
           register_item,
-          is_suspicious_override=is_override,
       ):
         break
 
-  return (
+  categorized_results = (
       results[utils.Classification.SAFE],
       results[utils.Classification.UNSAFE],
       results[utils.Classification.SUSPICIOUS],
       results[utils.Classification.UNKNOWN],
   )
+  return categorized_results

@@ -27,9 +27,8 @@ from typing import Any, FrozenSet
 # Eg. "os.system", "loads", "system"
 SUSPICIOUS_STRINGS: FrozenSet[str] = frozenset([
     "CodeType",
-    "_builtin_type",
-    "_make_function",
     "__builtin__",
+    "__builtin__.print",
     "__builtins__",
     "__call__",
     "__class__",
@@ -41,9 +40,13 @@ SUSPICIOUS_STRINGS: FrozenSet[str] = frozenset([
     "__setstate__",
     "__sub__",
     "__subclasses__",
+    "_builtin_type",
+    "_make_function",
     "attr",
     "builtins",
+    "builtins.print",
     "cloudpickle",
+    "cloudpickle.cloudpickle",
     "fnmatch",
     "getattr",
     "glob",
@@ -55,26 +58,26 @@ SUSPICIOUS_STRINGS: FrozenSet[str] = frozenset([
     "setattr",
     "shlex",
     "str.join",
-    "sympy.utilities.lambdify.lambdify",
     "tempfile",
-    "test.support.get_attribute",
     "xml.etree",
 ])
 
 UNSAFE_STRINGS: FrozenSet[str] = frozenset([
     "CreateThread",
     "Crypto",
+    "PIL.ImageMath",
     "RtlMoveMemory",
     "VirtualAlloc",
     "WaitForSingleObject",
-    "_compat_pickle",
-    "_pickle",
     "__builtin__.apply",
     "__builtin__.compile",
     "__builtin__.eval",
     "__builtin__.exec",
     "__builtin__.execfile",
     "__builtin__.open",
+    "_compat_pickle",
+    "_osx_support",
+    "_pickle",
     "aiohttp",
     "asyncio",
     "base64",
@@ -100,6 +103,7 @@ UNSAFE_STRINGS: FrozenSet[str] = frozenset([
     "eval",
     "exec",
     "fileinput",
+    "gensim.utils",
     "get_type_hints",
     "gzip.decompress",
     "httplib",
@@ -107,6 +111,7 @@ UNSAFE_STRINGS: FrozenSet[str] = frozenset([
     "io.open",
     "itemgetter",
     "jinja2",
+    "joblib.dump",
     "joblib.load",
     "joblib.memory",
     "joblib.numpy_pickle.NumpyArrayWrapper",
@@ -130,6 +135,7 @@ UNSAFE_STRINGS: FrozenSet[str] = frozenset([
     "pandas.ExcelWriter",
     "pandas.HDFStore",
     "pandas.io.clipboard",
+    "pandas.read_hdf",
     "pandas.read_pickle",
     "pexpect",
     "pickle.load",
@@ -145,20 +151,25 @@ UNSAFE_STRINGS: FrozenSet[str] = frozenset([
     "safer_pickle",
     "saferpickle",
     "scipy.weave",
-    "shutil.rmtree",
     "shutil.copy",
     "shutil.move",
+    "shutil.rmtree",
     "ssl",
-    "timeit.timeit",
-    "timeit.repeat",
+    "sympy.parsing",
+    "sympy.utilities.lambdify.lambdify",
+    "theano.gof.cmodule",
     "timeit.Timer",
+    "timeit.repeat",
+    "timeit.timeit",
     "torch._dynamo",
     "torch._inductor",
     "torch.distributed",
+    "torch.export.load",
     "torch.fx.experimental",
     "torch.hub",
     "torch.jit.load",
     "torch.load",
+    "torch.package",
     "torch.unsupported_tensor_ops",
     "torch.utils.collect_env",
     "torch.utils.cpp_extension",
@@ -182,6 +193,7 @@ UNSAFE_ROOT_PACKAGES: FrozenSet[str] = frozenset([
     "__main__",
     "_codecs",
     "_ctypes",
+    "_osx_support",
     "_pickle_copy",
     "_posixsubprocess",
     "antigravity",
@@ -201,12 +213,14 @@ UNSAFE_ROOT_PACKAGES: FrozenSet[str] = frozenset([
     "ctypes",
     "dill",
     "dill_copy",
+    "distutils",
     "doctest",
     "ensurepip",
     "faulthandler",
     "http",
     "httplib",
     "idlelib",
+    "imaplib",
     "imp",
     "importlib",
     "jinja2",
@@ -234,6 +248,7 @@ UNSAFE_ROOT_PACKAGES: FrozenSet[str] = frozenset([
     "subprocess",
     "sys",
     "sysconfig",
+    "test",
     "tkinter",
     "torch_copy",
     "trace",
@@ -500,6 +515,7 @@ ALL_BASE_CLASS_SPECS: tuple[str, ...] = (
 )
 
 SAFE_BUILTIN_TYPES: FrozenSet[str] = frozenset({
+    "Ellipsis",
     "NotImplemented",
     "bool",
     "bytearray",
@@ -521,6 +537,7 @@ SAFE_BUILTIN_TYPES: FrozenSet[str] = frozenset({
 })
 
 _NON_BASE_BUILTIN_TYPES: FrozenSet[str] = frozenset({
+    "Ellipsis",
     "NotImplemented",
     "ellipsis",
     "memoryview",
@@ -575,12 +592,24 @@ NEUTRAL_AST_BASE_NAMES: FrozenSet[str] = frozenset({
     "typing.Protocol",
 })
 
-SELF_PROTECTED_PREFIXES: FrozenSet[str] = frozenset({
-    "config.set_config_path",
+SELF_PROTECTED_MODULES: FrozenSet[str] = frozenset({
     "corrupy",
     "picklemagic",
     "safer_pickle",
     "saferpickle",
+})
+
+SELF_PROTECTED_PREFIXES: FrozenSet[str] = frozenset({
+    "config._CONFIG_STORE",
+    "config._ConfigStore",
+    "config._cache",
+    "config._config_path",
+    "config._get_list",
+    "config._parsed_section",
+    "config.get_allow_list",
+    "config.get_config_path",
+    "config.get_deny_list",
+    "lib.config",
 })
 
 UNSAFE_INLINE_PATTERNS: FrozenSet[str] = frozenset({
@@ -589,8 +618,13 @@ UNSAFE_INLINE_PATTERNS: FrozenSet[str] = frozenset({
     "eval(",
     "exec(",
     "compile(",
+    "os.environ",
     ".system(",
     ".popen(",
+    "subprocess.popen(",
+    "subprocess.run(",
+    "subprocess.call(",
+    "subprocess.check_output(",
     "import os;",
     "import os ",
     "from os import ",
@@ -609,6 +643,7 @@ UNSAFE_INLINE_PATTERNS: FrozenSet[str] = frozenset({
     "import urllib;",
     "from urllib import ",
     "import socket;",
+    "from socket import ",
 })
 
 UNSAFE_INLINE_BYTE_PATTERNS: tuple[bytes, ...] = tuple(
@@ -653,6 +688,7 @@ DANGEROUS_PACKAGE_MEMBERS: FrozenSet[str] = frozenset({
     "_lanscan_getnode",
     "_netstat_getnode",
     "_popen",
+    "_read_output",
     "_run_entry_point",
     "_unix_getnode",
     "_windll_getnode",
@@ -687,11 +723,14 @@ DANGEROUS_PACKAGE_MEMBERS: FrozenSet[str] = frozenset({
     "make_dataclass",
     "methodcaller",
     "pager",
+    "pipe_pager",
     "pipepager",
+    "plainpager",
     "popen",
     "read_csv",
     "read_feather",
     "read_fwf",
+    "read_hdf",
     "read_html",
     "read_json",
     "read_orc",
@@ -700,6 +739,9 @@ DANGEROUS_PACKAGE_MEMBERS: FrozenSet[str] = frozenset({
     "read_sql",
     "read_table",
     "read_xml",
+    "run_code",
+    "run_module",
+    "run_path",
     "safeimport",
     "save",
     "savemat",
@@ -710,15 +752,16 @@ DANGEROUS_PACKAGE_MEMBERS: FrozenSet[str] = frozenset({
     "spawnv_passfds",
     "sympify",
     "system",
+    "tempfile_pager",
     "tempfilepager",
     "testfile",
     "tofile",
+    "ttypager",
 })
 
 APPROVED_RECONSTRUCTOR_FUNCTIONS: FrozenSet[str] = frozenset({
     "_LoadEndianness",
     "_pickle_ufunc",
-    "dataclass",
     "new_block",
     "scalar",
 })
@@ -897,8 +940,10 @@ DANGEROUS_BUILD_STATE_KEYS: FrozenSet[str] = frozenset({
 })
 
 CALLABLE_BUILD_STATE_KEYS: FrozenSet[str] = frozenset({
+    "add",
     "append",
     "extend",
+    "update",
 })
 
 SAFE_DUNDER_RECONSTRUCTORS: FrozenSet[str] = frozenset({
@@ -907,16 +952,26 @@ SAFE_DUNDER_RECONSTRUCTORS: FrozenSet[str] = frozenset({
 })
 
 INTROSPECTION_ATTRIBUTE_PREFIXES: tuple[str, ...] = (
-    "func_",
-    "f_",
-    "gi_",
-    "cr_",
     "ag_",
     "co_",
+    "cr_",
+    "f_",
+    "func_",
+    "gi_",
+    "tb_",
 )
 
 INTROSPECTION_ATTRIBUTES: FrozenSet[str] = frozenset({
+    "_frame",
     "cell_contents",
-    "tb_frame",
-    "tb_next",
+    "mro",
+})
+
+FAKE_CLASS_INTERNAL_ATTRIBUTES: FrozenSet[str] = frozenset({
+    "_args",
+    "_kwargs",
+    "_list_items",
+    "_new_args",
+    "_new_kwargs",
+    "_setstate_args",
 })

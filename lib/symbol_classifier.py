@@ -18,7 +18,6 @@ import ast
 import functools
 import importlib
 import importlib.util
-import inspect
 import re
 import sys
 import types
@@ -30,6 +29,7 @@ from lib import constants
 from lib import runtime_inspector
 from lib import utils
 
+_COMPAT_PICKLE = importlib.import_module("_compat_pickle")
 _WHITESPACE_NORMALIZE_RE = re.compile(r"[ \t]+")
 
 
@@ -48,14 +48,10 @@ def get_module_members(module_name: str) -> Set[str] | None:
     4. If spec is not present and its origin does not exist.
   """
 
-  # If module is already imported, __init__.py will not be called while
-  # importing the module again
-  if module_name in sys.modules:
-    try:
-      imported_module = importlib.import_module(module_name)
-    except ImportError:
-      return None
-    members = {member for member, _ in inspect.getmembers(imported_module)}
+  # Use dir() on already-loaded modules instead of inspect.getmembers() so
+  # PEP 562 module __getattr__ hooks do not execute lazy submodules on scan.
+  if (imported_module := sys.modules.get(module_name)) is not None:
+    members = set(dir(imported_module))
     return members
 
   try:
@@ -184,6 +180,8 @@ def resolve_library_modules_from_results(
         and base_module in final_results
         and base_module not in constants.UNSAFE_STRINGS
         and base_module not in constants.SUSPICIOUS_STRINGS
+        and base_module not in constants.DANGEROUS_PACKAGE_MEMBERS
+        and not utils.is_dunder_or_introspection_attr(base_module)
         and (
             classify_symbol(base_module) == result_classification
             or result_classification == utils.Classification.UNSAFE
@@ -195,14 +193,17 @@ def resolve_library_modules_from_results(
 
   # Remove less specific versions of qualified modules (e.g., os when os.system
   # is present, or requests.api when requests.api.post is present), keeping
-  # bare `builtins` intact so callers still see its standalone signal.
+  # bare `builtins` / `__builtin__` intact so callers still see their signal.
   underspecific_qualified_modules_to_remove = set()
   for qualified_result in final_results:
     result_classification = classify_symbol(qualified_result)
     attribute_parts = qualified_result.split(".")
     for prefix_length in range(1, len(attribute_parts)):
       parent_symbol = ".".join(attribute_parts[:prefix_length])
-      if parent_symbol == "builtins" or parent_symbol not in final_results:
+      if (
+          parent_symbol in ("builtins", "__builtin__")
+          or parent_symbol not in final_results
+      ):
         continue
       parent_classification = classify_symbol(parent_symbol)
       if (
@@ -402,10 +403,13 @@ def classify_symbol(symbol: str) -> utils.Classification:
   if symbol_clean in constants.SUSPICIOUS_STRINGS:
     return utils.Classification.SUSPICIOUS
 
-  if (
-      symbol_clean in constants.SAFE_STRINGS
-      or symbol_clean in constants.INTERNAL_SANDBOX_SAFE_SYMBOLS
-  ):
+  if symbol_clean in constants.INTERNAL_SANDBOX_SAFE_SYMBOLS:
+    return utils.Classification.SAFE
+
+  if utils.is_self_protected_symbol(symbol_clean):
+    return utils.Classification.UNSAFE
+
+  if symbol_clean in constants.SAFE_STRINGS:
     return utils.Classification.SAFE
 
   if parts and (
@@ -417,15 +421,30 @@ def classify_symbol(symbol: str) -> utils.Classification:
   ):
     return utils.Classification.UNSAFE
 
+  if (
+      len(parts) >= 2
+      and (mapped := _COMPAT_PICKLE.NAME_MAPPING.get((parts[0], parts[1])))
+      is not None
+  ):
+    mapped_symbol = ".".join((*mapped, *parts[2:]))
+    if mapped_symbol != symbol_clean:
+      return classify_symbol(mapped_symbol)
+
+  if len(parts) >= 2 and parts[0] in _COMPAT_PICKLE.IMPORT_MAPPING:
+    mapped_symbol = ".".join(
+        (_COMPAT_PICKLE.IMPORT_MAPPING[parts[0]], *parts[1:])
+    )
+    if mapped_symbol != symbol_clean:
+      return classify_symbol(mapped_symbol)
+
   if parts and (
       utils.matches_symbol_prefix_list(
           symbol_clean, constants.SUSPICIOUS_STRINGS
       )
-      or any(part in constants.SUSPICIOUS_STRINGS for part in parts)
+      or parts[-1] in constants.SUSPICIOUS_STRINGS
   ):
     return utils.Classification.SUSPICIOUS
 
-  has_intermediate_dunder = False
   if parts:
     prefix_symbol = ".".join(parts[:-1])
     has_intermediate_dunder = any(
@@ -441,30 +460,23 @@ def classify_symbol(symbol: str) -> utils.Classification:
     ):
       return utils.Classification.SAFE
 
-  if parts and parts[0] in constants.APPROVED_ROOT_PACKAGES:
-    if has_intermediate_dunder:
+    if any(utils.is_dunder_or_introspection_attr(part) for part in parts[1:]):
       return utils.Classification.SUSPICIOUS
+  elif (
+      symbol_clean != "__main__"
+      and utils.is_dunder_or_introspection_attr(symbol_clean)
+      and symbol_clean not in constants.SAFE_METADATA_ATTRIBUTES
+  ):
+    return utils.Classification.SUSPICIOUS
 
-    is_safe_dunder_reconstructor = (
-        parts[-1] in constants.SAFE_DUNDER_RECONSTRUCTORS
-    )
-    is_dataclasses_decorator = (
-        len(parts) == 2
-        and parts[0] == "dataclasses"
-        and parts[1] == "dataclass"
-    )
-    if is_safe_dunder_reconstructor or is_dataclasses_decorator:
+  if parts and parts[0] in constants.APPROVED_ROOT_PACKAGES:
+    if parts[-1] in constants.SAFE_DUNDER_RECONSTRUCTORS:
       return utils.Classification.SAFE
 
     return (
         classify_approved_root_symbol(symbol_clean)
         or utils.Classification.UNKNOWN
     )
-
-  if parts and utils.matches_symbol_prefix_list(
-      symbol_clean, constants.SAFE_STRINGS
-  ):
-    return utils.Classification.SAFE
 
   return utils.Classification.UNKNOWN
 

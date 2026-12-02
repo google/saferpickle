@@ -92,14 +92,19 @@ class _SaferFakeWarning(picklemagic.FakeWarning):
     """Records extended elements on the fake instance during `APPENDS`."""
     self.__dict__.setdefault("_list_items", []).extend(values)
 
+  add = append
+
+  def update(self, values: Any) -> None:
+    """Records updated dictionary or iterable entries on the fake instance."""
+    if isinstance(values, dict):
+      for key, val in values.items():
+        self.__dict__[str(key)] = val
+    else:
+      self.__dict__.setdefault("_list_items", []).extend(values)
+
 
 class SaferUnpickler(picklemagic.SafeUnpickler):
-  """Subclass of SafeUnpickler to optimize state checking during BUILD.
-
-  Overrides and refines object state verification to prevent bypasses from
-  injecting malicious state or invoking dangerous reduction callbacks on
-  untrusted classes.
-  """
+  """Subclass of SafeUnpickler to optimize state checking during BUILD."""
 
   def __init__(self, file: Any, *args: Any, **kwargs: Any) -> None:
     """Initializes `SaferUnpickler` with CRLF normalization and fast byte loaders.
@@ -109,6 +114,7 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
       *args: Additional positional arguments forwarded to `SafeUnpickler`.
       **kwargs: Additional keyword arguments forwarded to `SafeUnpickler`.
     """
+    kwargs.setdefault("encoding", "latin1")
     super().__init__(file, *args, **kwargs)
     self._raw_stream = file
     self._scanned_span_cache: dict[
@@ -159,7 +165,7 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
       return cls
 
     full_name = _format_symbol_name(module, name)
-    cls_verdict, is_allowlisted = symbol_classifier.classify_symbol_with_config(
+    cls_verdict, _ = symbol_classifier.classify_symbol_with_config(
         full_name, config.get_allow_list(), config.get_deny_list()
     )
     if cls_verdict == utils.Classification.UNSAFE:
@@ -173,7 +179,7 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
       return cls
 
     pm_logger.warning("Safe module/class imported: %s", full_name)
-    if is_allowlisted or full_name != "functools.partial":
+    if full_name != "functools.partial":
       setattr(cls, "_is_safe_symbol", True)
     return cls
 
@@ -229,7 +235,9 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
       for element in pid[1:]:
         if isinstance(element, (str, bytes)):
           _log_pid(element, check_benign_storage=True)
-      return self.class_factory("Storage", "torch")()
+      storage_cls = self.class_factory("Storage", "torch")
+      setattr(storage_cls, "_is_safe_symbol", True)
+      return storage_cls()
 
     _log_pid(pid)
     return self.class_factory("PersistentObject", "persistent_id")()
@@ -237,30 +245,92 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
   def _state_has_dangerous_keys(self, state: Any) -> bool:
     """Checks whether a `BUILD` state payload overwrites dangerous attributes."""
     dicts_to_check = []
-    visited_dict_ids = set()
+    visited_ids = set()
 
-    def _enqueue_dict(candidate_dict: dict[Any, Any]) -> None:
-      dict_id = id(candidate_dict)
-      if dict_id in visited_dict_ids:
+    def _mark_visited(obj: Any) -> bool:
+      """Marks `obj` visited by `id()`, returning False if already seen."""
+      obj_id = id(obj)
+      if obj_id in visited_ids:
+        return False
+      visited_ids.add(obj_id)
+      return True
+
+    def _extract_key_value_pairs(sequence_candidate: Any) -> None:
+      """Recursively extracts `(key, value)` pairs from nested sequences."""
+      if isinstance(sequence_candidate, (dict, picklemagic.FakeClass)):
+        _add_candidate_dict(sequence_candidate)
         return
-      visited_dict_ids.add(dict_id)
-      dicts_to_check.append(candidate_dict)
+      if not isinstance(
+          sequence_candidate, (list, tuple, set, frozenset)
+      ) or not _mark_visited(sequence_candidate):
+        return
 
-    if isinstance(state, dict):
-      _enqueue_dict(state)
-    elif isinstance(state, tuple) and len(state) == 2:
-      if isinstance(state[0], dict):
-        _enqueue_dict(state[0])
-      if isinstance(state[1], dict):
-        _enqueue_dict(state[1])
+      if (
+          isinstance(sequence_candidate, (list, tuple))
+          and len(sequence_candidate) == 2
+          and isinstance(sequence_candidate[0], (str, bytes))
+      ):
+        dicts_to_check.append({sequence_candidate[0]: sequence_candidate[1]})
+        return
+      for element in sequence_candidate:
+        _extract_key_value_pairs(element)
+
+    def _add_candidate_dict(candidate: Any) -> None:
+      """Extracts attribute dicts from `candidate` into `dicts_to_check`."""
+      if isinstance(candidate, dict):
+        if _mark_visited(candidate):
+          dicts_to_check.append(candidate)
+        return
+      if not isinstance(candidate, picklemagic.FakeClass) or not _mark_visited(
+          candidate
+      ):
+        return
+
+      candidate_dict = getattr(candidate, "__dict__", None)
+      if not isinstance(candidate_dict, dict):
+        return
+
+      filtered_attributes = {
+          attribute_key: attribute_value
+          for attribute_key, attribute_value in candidate_dict.items()
+          if attribute_key not in constants.FAKE_CLASS_INTERNAL_ATTRIBUTES
+      }
+      dicts_to_check.append(filtered_attributes)
+
+      for keyword_attr_name in ("_new_kwargs", "_kwargs"):
+        keyword_dict = candidate_dict.get(keyword_attr_name)
+        if isinstance(keyword_dict, dict):
+          _add_candidate_dict(keyword_dict)
+
+      for positional_attr_name in ("_new_args", "_args"):
+        positional_args = candidate_dict.get(positional_attr_name)
+        if isinstance(positional_args, (list, tuple)):
+          for positional_arg in positional_args:
+            _extract_key_value_pairs(positional_arg)
+
+      list_items = candidate_dict.get("_list_items")
+      if isinstance(list_items, (list, tuple)):
+        _extract_key_value_pairs(list_items)
+
+    if isinstance(state, tuple):
+      for tuple_item in state:
+        _add_candidate_dict(tuple_item)
+    else:
+      _add_candidate_dict(state)
 
     for state_dict in dicts_to_check:
       for key, val in state_dict.items():
         key_str = _decode_bytes_or_str(key)
-        if key_str == "__dict__" and isinstance(val, dict):
-          _enqueue_dict(val)
+        if key_str == "__dict__":
+          if not isinstance(val, (dict, picklemagic.FakeClass)):
+            return True
+          _add_candidate_dict(val)
           continue
-        if key_str in constants.DANGEROUS_BUILD_STATE_KEYS:
+        if key_str in constants.DANGEROUS_BUILD_STATE_KEYS or (
+            isinstance(key_str, str)
+            and utils.is_dunder_or_introspection_attr(key_str)
+            and key_str not in constants.SAFE_METADATA_ATTRIBUTES
+        ):
           return True
         if key_str in constants.CALLABLE_BUILD_STATE_KEYS and (
             isinstance(val, (picklemagic.FakeClass, picklemagic.FakeClassType))
@@ -282,7 +352,16 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
     inst = self.stack[-2] if len(self.stack) >= 2 else None
     is_blocked = False
     try:
-      if self._state_has_dangerous_keys(state):
+      if self._is_functools_partial_instance(inst):
+        if not self._is_valid_partial_setstate(
+            state, visited_object_ids={id(inst)}
+        ):
+          is_blocked = True
+        else:
+          self.stack.pop()
+          inst.__dict__["_setstate_args"] = state
+          return
+      elif self._state_has_dangerous_keys(state):
         is_blocked = True
       else:
         if inst is not None:
@@ -292,7 +371,9 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
             state, only_suspicious=True
         ):
           is_blocked = True
-        elif type(inst).__dict__.get("_is_safe_symbol", False):
+        elif type(inst).__dict__.get(
+            "_is_safe_symbol", False
+        ) and not self._state_contains_fake_class(state):
           self.stack.pop()
           return
         elif not isinstance(inst, picklemagic.FakeClass) and (
@@ -305,6 +386,15 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
     if is_blocked:
       self.has_blocked_unsafe_build_instr = True
       self.stack.pop()
+      return
+
+    if isinstance(state, picklemagic.FakeClass) and isinstance(
+        inst, picklemagic.FakeClass
+    ):
+      self.stack.pop()
+      for attr_key, attr_val in state.__dict__.items():
+        if attr_key not in constants.FAKE_CLASS_INTERNAL_ATTRIBUTES:
+          inst.__dict__[attr_key] = attr_val
       return
 
     if (
@@ -369,6 +459,327 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
       )
     return False
 
+  @staticmethod
+  def _is_sandbox_callable(target: Any) -> bool:
+    """Checks whether `target` is a sandboxed `FakeClass` callable or type."""
+    return isinstance(target, picklemagic.FakeClass) or _is_fake_class_type(
+        target
+    )
+
+  @staticmethod
+  def _is_functools_partial_type(candidate: Any) -> bool:
+    """Checks whether `candidate` is the sandbox `functools.partial` class."""
+    candidate_type = type(candidate)
+    if candidate_type is not picklemagic.FakeClassType:
+      return False
+    return (
+        getattr(candidate, "__module__", "") == "functools"
+        and getattr(candidate, "__name__", "") == "partial"
+    )
+
+  @staticmethod
+  def _is_functools_partial_instance(candidate: Any) -> bool:
+    """Checks whether `candidate` is a sandbox `functools.partial` instance."""
+    candidate_type = type(candidate)
+    if candidate_type is picklemagic.FakeClassType:
+      return False
+    if not isinstance(candidate, picklemagic.FakeClass):
+      return False
+    return (
+        candidate.__class__.__module__ == "functools"
+        and candidate.__class__.__name__ == "partial"
+    )
+
+  @staticmethod
+  def _has_dangerous_partial_kwds(kwds: Any) -> bool:
+    """Checks whether a `functools.partial` keyword dict has invalid keys."""
+    if not isinstance(kwds, dict):
+      return True
+
+    for kw_key in kwds:
+      kw_key_str = _decode_bytes_or_str(kw_key)
+      if kw_key_str is None:
+        return True
+      if utils.is_dunder_or_introspection_attr(kw_key_str):
+        return True
+
+    return False
+
+  def _is_safe_partial_target(
+      self,
+      target: Any,
+      visited_object_ids: set[int] | None = None,
+      *,
+      only_suspicious: bool = False,
+      inspection_depth: int = 0,
+      allow_list: Optional[frozenset[str]] = None,
+      deny_list: Optional[frozenset[str]] = None,
+  ) -> bool:
+    """Checks whether `target` is an explicitly safe `functools.partial` target.
+
+    Args:
+      target: Wrapped callable argument at index 0 of `functools.partial`.
+      visited_object_ids: Set of already-visited `id(obj)` integers.
+      only_suspicious: Passed through when inspecting bound argument values.
+      inspection_depth: Current recursion depth within the object graph.
+      allow_list: Optional cached allow-list symbol prefixes.
+      deny_list: Optional cached deny-list symbol prefixes.
+
+    Returns:
+      True if `target` is safe to wrap in `functools.partial`.
+    """
+    if inspection_depth > 64:
+      return False
+
+    if visited_object_ids is None:
+      visited_object_ids = set()
+
+    target_type = type(target)
+    if target_type is picklemagic.FakeClassType and target.__dict__.get(
+        "_is_safe_symbol", False
+    ):
+      return not self._state_contains_fake_class(
+          target,
+          visited_object_ids,
+          only_suspicious,
+          inspection_depth + 1,
+          allow_list,
+          deny_list,
+      )
+
+    if self._is_functools_partial_instance(target):
+      target_id = id(target)
+      if target_id in visited_object_ids:
+        return False
+
+      next_visited = set(visited_object_ids)
+      next_visited.add(target_id)
+      return not self._partial_instance_has_unsafe_state(
+          target,
+          next_visited,
+          only_suspicious=only_suspicious,
+          inspection_depth=inspection_depth + 1,
+          allow_list=allow_list,
+          deny_list=deny_list,
+      )
+
+    return False
+
+  def _is_valid_partial_setstate(
+      self,
+      state: Any,
+      visited_object_ids: set[int] | None = None,
+      *,
+      only_suspicious: bool = True,
+      inspection_depth: int = 0,
+      allow_list: Optional[frozenset[str]] = None,
+      deny_list: Optional[frozenset[str]] = None,
+  ) -> bool:
+    """Validates a `BUILD` state tuple for `functools.partial.__setstate__`.
+
+    Args:
+      state: State payload passed to `BUILD` or stored in `_setstate_args`.
+      visited_object_ids: Set of already-visited `id(obj)` integers.
+      only_suspicious: Passed through when inspecting bound argument values.
+      inspection_depth: Current recursion depth within the object graph.
+      allow_list: Optional cached allow-list symbol prefixes.
+      deny_list: Optional cached deny-list symbol prefixes.
+
+    Returns:
+      True if `state` is a valid and safe `functools.partial` state tuple.
+    """
+    if not isinstance(state, tuple) or len(state) != 4:
+      return False
+
+    if visited_object_ids is None:
+      visited_object_ids = set()
+
+    state_func, state_args, state_kwds, state_namespace = state
+    if not isinstance(state_args, tuple):
+      return False
+    if state_kwds is not None and self._has_dangerous_partial_kwds(state_kwds):
+      return False
+    if state_namespace is not None:
+      if not isinstance(state_namespace, dict):
+        return False
+      if self._state_has_dangerous_keys(state_namespace):
+        return False
+
+    if not self._is_safe_partial_target(
+        state_func,
+        visited_object_ids,
+        only_suspicious=only_suspicious,
+        inspection_depth=inspection_depth + 1,
+        allow_list=allow_list,
+        deny_list=deny_list,
+    ):
+      return False
+
+    for state_component in (state_args, state_kwds, state_namespace):
+      if state_component is not None and self._state_contains_fake_class(
+          state_component,
+          visited_object_ids,
+          only_suspicious,
+          inspection_depth + 1,
+          allow_list,
+          deny_list,
+      ):
+        return False
+
+    return True
+
+  def _has_invalid_partial_construction_args(
+      self,
+      args: Any,
+      kwargs: Any = None,
+      *,
+      visited_object_ids: set[int] | None = None,
+      only_suspicious: bool = True,
+      inspection_depth: int = 0,
+      allow_list: Optional[frozenset[str]] = None,
+      deny_list: Optional[frozenset[str]] = None,
+  ) -> bool:
+    """Checks whether construction arguments for `functools.partial` are unsafe."""
+    if not isinstance(args, tuple) or not args:
+      return True
+
+    if not self._is_safe_partial_target(
+        args[0],
+        visited_object_ids,
+        only_suspicious=only_suspicious,
+        inspection_depth=inspection_depth,
+        allow_list=allow_list,
+        deny_list=deny_list,
+    ):
+      return True
+
+    if len(args) > 1 and self._state_contains_fake_class(
+        args[1:],
+        visited_object_ids,
+        only_suspicious,
+        inspection_depth,
+        allow_list,
+        deny_list,
+    ):
+      return True
+
+    if kwargs is not None:
+      if self._has_dangerous_partial_kwds(kwargs):
+        return True
+      if self._state_contains_fake_class(
+          kwargs,
+          visited_object_ids,
+          only_suspicious,
+          inspection_depth,
+          allow_list,
+          deny_list,
+      ):
+        return True
+
+    return False
+
+  def _partial_instance_has_unsafe_state(
+      self,
+      partial_inst: Any,
+      visited_object_ids: set[int],
+      *,
+      only_suspicious: bool,
+      inspection_depth: int,
+      allow_list: Optional[frozenset[str]] = None,
+      deny_list: Optional[frozenset[str]] = None,
+  ) -> bool:
+    """Checks whether a sandbox `functools.partial` instance holds unsafe state."""
+    effective_deny_list = (
+        deny_list if deny_list is not None else config.get_deny_list()
+    )
+    if utils.matches_symbol_prefix_list(
+        "functools.partial", effective_deny_list
+    ):
+      return True
+
+    inst_dict = getattr(partial_inst, "__dict__", None)
+    if not isinstance(inst_dict, dict):
+      return True
+
+    next_depth = inspection_depth + 1
+    has_verified_target = False
+    if "_new_args" in inst_dict:
+      if self._has_invalid_partial_construction_args(
+          inst_dict["_new_args"],
+          visited_object_ids=visited_object_ids,
+          only_suspicious=only_suspicious,
+          inspection_depth=next_depth,
+          allow_list=allow_list,
+          deny_list=effective_deny_list,
+      ):
+        return True
+      has_verified_target = True
+
+    if "_setstate_args" in inst_dict:
+      if not self._is_valid_partial_setstate(
+          inst_dict["_setstate_args"],
+          visited_object_ids,
+          only_suspicious=only_suspicious,
+          inspection_depth=next_depth,
+          allow_list=allow_list,
+          deny_list=effective_deny_list,
+      ):
+        return True
+      has_verified_target = True
+
+    if not has_verified_target:
+      return True
+
+    values_to_scan = []
+    for kw_attr_name in ("_new_kwargs", "_kwargs"):
+      kw_dict = inst_dict.get(kw_attr_name)
+      if kw_dict is not None:
+        if self._has_dangerous_partial_kwds(kw_dict):
+          return True
+        values_to_scan.append(kw_dict)
+
+    for seq_attr_name in ("_args", "_list_items"):
+      seq_value = inst_dict.get(seq_attr_name)
+      if seq_value:
+        values_to_scan.append(seq_value)
+
+    user_state = {
+        attr_key: attr_val
+        for attr_key, attr_val in inst_dict.items()
+        if attr_key not in constants.FAKE_CLASS_INTERNAL_ATTRIBUTES
+    }
+    if user_state:
+      if self._state_has_dangerous_keys(user_state):
+        return True
+      values_to_scan.append(user_state)
+
+    for value in values_to_scan:
+      if self._state_contains_fake_class(
+          value,
+          visited_object_ids,
+          only_suspicious,
+          next_depth,
+          allow_list,
+          effective_deny_list,
+      ):
+        return True
+
+    return False
+
+  @classmethod
+  def _is_reconstructor_partial_call(cls, func: Any, args: Any) -> bool:
+    """Checks if `func(args)` invokes `copyreg._reconstructor` on `partial`."""
+    func_type = type(func)
+    if func_type is not picklemagic.FakeClassType:
+      return False
+    if getattr(func, "__module__", "") not in ("copyreg", "copy_reg"):
+      return False
+    if getattr(func, "__name__", "") != "_reconstructor":
+      return False
+    if not isinstance(args, (tuple, list)) or len(args) < 2:
+      return False
+    return cls._is_functools_partial_type(args[1])
+
   def load_reduce(self, *unused_args: Any) -> None:
     """Executes `REDUCE` in the sandbox, flagging suspicious args and caching safe calls.
 
@@ -378,6 +789,21 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
     stack = self.stack
     args = stack.pop()
     func = stack[-1]
+
+    if not self._is_sandbox_callable(
+        func
+    ) or self._is_functools_partial_instance(func):
+      self.has_blocked_unsafe_build_instr = True
+      stack[-1] = self.class_factory("failed_reduce", "picklemagic")()
+      return
+
+    if self._is_functools_partial_type(
+        func
+    ) and self._has_invalid_partial_construction_args(args):
+      self.has_blocked_unsafe_build_instr = True
+
+    if self._is_reconstructor_partial_call(func, args):
+      self.has_blocked_unsafe_build_instr = True
 
     is_safe_func = isinstance(func, type) and func.__dict__.get(
         "_is_safe_symbol", False
@@ -410,6 +836,52 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
           "Failed to reduce %s with %s: %s", func, args, e
       )
       stack[-1] = self.class_factory("failed_reduce", "picklemagic")()
+
+  def _is_blocked_instantiation(
+      self, target: Any, args: Any, kwargs: Any = None
+  ) -> bool:
+    """Checks whether an `INST`/`OBJ`/`NEWOBJ` call violates sandbox rules."""
+    if not self._is_sandbox_callable(target):
+      return True
+    if self._is_functools_partial_instance(target):
+      return True
+
+    args_tuple = tuple(args) if isinstance(args, list) else args
+    if self._is_reconstructor_partial_call(target, args_tuple):
+      return True
+    if self._is_functools_partial_type(
+        target
+    ) and self._has_invalid_partial_construction_args(args_tuple, kwargs):
+      return True
+    if self._state_contains_fake_class(args, only_suspicious=True):
+      return True
+    if kwargs is not None and self._state_contains_fake_class(
+        kwargs, only_suspicious=True
+    ):
+      return True
+    return False
+
+  def _instantiate(self, klass: Any, args: Any) -> None:
+    """Instantiates `klass` for `INST`/`OBJ` opcodes after sandbox validation."""
+    self._inspect_callable_byte_args(klass, args)
+    if self._is_blocked_instantiation(klass, args):
+      self.has_blocked_unsafe_build_instr = True
+      self.stack.append(
+          self.class_factory("failed_instantiate", "picklemagic")()
+      )
+      return
+    super()._instantiate(klass, args)
+
+  def _instantiate_newobj(
+      self, cls: Any, args: Any, kwargs: Any = None
+  ) -> None:
+    """Handles `NEWOBJ` and `NEWOBJ_EX` opcodes after sandbox validation."""
+    self._inspect_callable_byte_args(cls, args, kwargs)
+    if self._is_blocked_instantiation(cls, args, kwargs):
+      self.has_blocked_unsafe_build_instr = True
+      self.stack.append(self.class_factory("failed_newobj", "picklemagic")())
+      return
+    super()._instantiate_newobj(cls, args, kwargs)
 
   def _read_exact(self, length: int) -> bytes:
     """Reads `length` bytes from stream or raises `EOFError` if truncated."""
@@ -654,18 +1126,6 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
     if is_str_bytes_decode:
       self.has_blocked_unsafe_build_instr = True
 
-  def _instantiate(self, klass: Any, args: Any) -> None:
-    """Inspects byte payloads before sandbox `OBJ`/`INST` instantiation."""
-    self._inspect_callable_byte_args(klass, args)
-    super()._instantiate(klass, args)
-
-  def _instantiate_newobj(
-      self, cls: Any, args: Any, kwargs: Any = None
-  ) -> None:
-    """Inspects byte payloads before sandbox `NEWOBJ`/`NEWOBJ_EX`."""
-    self._inspect_callable_byte_args(cls, args, kwargs)
-    super()._instantiate_newobj(cls, args, kwargs)
-
   def _state_contains_fake_class(  # pyrefly: ignore[bad-override]
       self,
       object_to_inspect: Any,
@@ -720,10 +1180,50 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
       return False
     visited_object_ids.add(current_object_id)
 
-    if isinstance(
-        object_to_inspect, picklemagic.FakeClass
-    ) or _is_fake_class_type(object_to_inspect):
-      if isinstance(object_to_inspect, picklemagic.FakeClass):
+    if object_type.__dict__.get("_is_safe_symbol", False):
+      inst_dict = getattr(object_to_inspect, "__dict__", None)
+      if isinstance(inst_dict, dict):
+        return self._state_contains_fake_class(
+            inst_dict,
+            visited_object_ids,
+            only_suspicious,
+            inspection_depth + 1,
+            allow_list,
+            deny_list,
+        )
+      return False
+
+    if (
+        object_type is picklemagic.FakeClassType
+        and object_to_inspect.__dict__.get("_is_safe_symbol", False)
+    ):
+      for attribute_key, attribute_value in object_to_inspect.__dict__.items():
+        if attribute_key.startswith("_"):
+          continue
+        if self._state_contains_fake_class(
+            attribute_value,
+            visited_object_ids,
+            only_suspicious,
+            inspection_depth + 1,
+            allow_list,
+            deny_list,
+        ):
+          return True
+      return False
+
+    if self._is_sandbox_callable(object_to_inspect):
+      if self._is_functools_partial_instance(object_to_inspect):
+        return self._partial_instance_has_unsafe_state(
+            object_to_inspect,
+            visited_object_ids,
+            only_suspicious=only_suspicious,
+            inspection_depth=inspection_depth,
+            allow_list=allow_list,
+            deny_list=deny_list,
+        )
+
+      is_fake_instance = isinstance(object_to_inspect, picklemagic.FakeClass)
+      if is_fake_instance:
         module_name = object_to_inspect.__class__.__module__
         attribute_name = object_to_inspect.__class__.__name__
       else:
@@ -736,17 +1236,23 @@ class SaferUnpickler(picklemagic.SafeUnpickler):
       if utils.is_self_protected_symbol(full_symbol_name):
         return True
 
-      cls_verdict, _ = symbol_classifier.classify_symbol_with_config(
-          full_symbol_name, allow_list, deny_list
+      cls_verdict, is_allowlisted = (
+          symbol_classifier.classify_symbol_with_config(
+              full_symbol_name, allow_list, deny_list
+          )
       )
+      if cls_verdict in (
+          utils.Classification.UNSAFE,
+          utils.Classification.SUSPICIOUS,
+      ):
+        return True
       if cls_verdict == utils.Classification.SAFE:
-        return False
-      if only_suspicious:
-        return cls_verdict in (
-            utils.Classification.UNSAFE,
-            utils.Classification.SUSPICIOUS,
-        )
-      return True
+        if not is_fake_instance:
+          return False
+        if not is_allowlisted and not only_suspicious:
+          return True
+      elif not only_suspicious:
+        return True
 
     if isinstance(object_to_inspect, (list, tuple, set, frozenset)):
       return any(
@@ -891,37 +1397,69 @@ def get_class_instantiations(
     Tuple of `(picklemagic_output, was_unsafe_build_blocked, has_scan_error)`.
   """
   picklemagic_output = io.StringIO()
-  unpickler = None
+  was_unsafe_build_blocked = False
   has_scan_error = False
 
-  if isinstance(pickle_bytes, (bytes, bytearray, memoryview)):
-    original_pos = None
-    pickle_stream = io.BytesIO(pickle_bytes)
+  original_pos = archives.get_stream_pos(pickle_bytes)
+  normalized_input = archives.ensure_seekable_stream(pickle_bytes)
+  if isinstance(normalized_input, (bytes, bytearray, memoryview)):
+    pickle_stream: Any = io.BytesIO(normalized_input)
   else:
-    original_pos = archives.get_stream_pos(pickle_bytes)
-    pickle_stream = pickle_bytes
+    pickle_stream = normalized_input
 
   try:
     with _PICKLEMAGIC_LOG_CAPTURE.capture(picklemagic_output):
       try:
-        factory = picklemagic.FakeClassFactory([], _SaferFakeWarning)
-        unpickler = SaferUnpickler(
-            pickle_stream,
-            class_factory=factory,
-            safe_modules=(),
-            unsafe_modules=constants.UNSAFE_STRINGS,
-        )
-        factory.default.unpickler = unpickler
-        unpickler.load()
+        while True:
+          frame_start = archives.get_stream_pos(pickle_stream)
+          bound_warning_cls = type(
+              "_BoundSaferFakeWarning",
+              (_SaferFakeWarning,),
+              {"unpickler": None, "__module__": "corrupy.picklemagic"},
+          )
+          factory = picklemagic.FakeClassFactory([], bound_warning_cls)
+          unpickler = SaferUnpickler(
+              pickle_stream,
+              class_factory=factory,
+          )
+          setattr(bound_warning_cls, "unpickler", unpickler)
+          try:
+            unpickler.load()
+          finally:
+            if getattr(unpickler, "has_blocked_unsafe_build_instr", False):
+              was_unsafe_build_blocked = True
+
+          after_pos = archives.get_stream_pos(pickle_stream)
+          unframer = getattr(unpickler, "_unframer", None)
+          current_frame = getattr(unframer, "current_frame", None)
+          if isinstance(current_frame, io.BytesIO) and after_pos is not None:
+            frame_pos = current_frame.tell()
+            current_frame.seek(0, io.SEEK_END)
+            unread_in_frame = current_frame.tell() - frame_pos
+            if unread_in_frame > 0:
+              after_pos = max(frame_start or 0, after_pos - unread_in_frame)
+              archives.safe_seek(pickle_stream, after_pos)
+
+          if (
+              frame_start is None
+              or after_pos is None
+              or after_pos <= frame_start
+          ):
+            break
+
+          peeked = archives.peek_bytes(pickle_stream, 1024)
+          stripped = peeked.lstrip(b"\x00\n\r ")
+          if not stripped or stripped.startswith(b"000"):
+            break
+
+          next_pos = after_pos + (len(peeked) - len(stripped))
+          archives.safe_seek(pickle_stream, next_pos)
+          if not archives.is_pickle_file(pickle_stream, check_magic_bytes=True):
+            break
       except Exception as e:  # pylint: disable=broad-exception-caught
         logging.warning("Sandbox unpickling failed: %s", e)
         has_scan_error = True
   finally:
     archives.safe_seek(pickle_bytes, original_pos)
 
-  was_unsafe_build_blocked = (
-      getattr(unpickler, "has_blocked_unsafe_build_instr", False)
-      if unpickler is not None
-      else False
-  )
   return picklemagic_output, was_unsafe_build_blocked, has_scan_error

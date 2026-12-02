@@ -361,9 +361,7 @@ def classify_approved_root_function(
 ) -> utils.Classification:
   """Classifies a live non-type callable under an approved root package."""
   if root_package in constants.RESTRICTED_APPROVED_ROOTS:
-    if (
-        root_package == "dataclasses" and symbol_name == "dataclass"
-    ) or symbol_name in constants.SAFE_DUNDER_RECONSTRUCTORS:
+    if symbol_name in constants.SAFE_DUNDER_RECONSTRUCTORS:
       return utils.Classification.SAFE
     return utils.Classification.UNKNOWN
 

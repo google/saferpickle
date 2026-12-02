@@ -73,7 +73,6 @@ def copy_module(original_name: str, new_name: str) -> types.ModuleType | None:
   new_module.__name__ = new_name
   if hasattr(original_module, "__file__"):
     new_module.__file__ = f"{new_name}.py"
-  sys.modules[new_name] = new_module
 
   return new_module
 
@@ -213,6 +212,14 @@ def is_self_protected_symbol(symbol: str) -> bool:
       or normalized_symbol in constants.INTERNAL_SANDBOX_SAFE_SYMBOLS
   ):
     return False
+
+  segments = normalized_symbol.replace(" ", ".").split(".")
+  if any(
+      segment in constants.SELF_PROTECTED_MODULES
+      or segment == "set_config_path"
+      for segment in segments
+  ):
+    return True
 
   return matches_symbol_prefix_list(
       normalized_symbol, constants.SELF_PROTECTED_PREFIXES, match_suffix=True

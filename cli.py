@@ -124,11 +124,19 @@ def scan_directory(directory_path: str) -> List[Dict[str, Any]]:
             "classification": "unsafe",
             "justification": f"Found malicious results: {error}",
         }
-      except (IOError, OSError, ValueError) as e:
+      except (
+          IOError,
+          OSError,
+          ValueError,
+          EOFError,
+          safer_pickle.StrictCheckError,
+      ) as error:
         file_result = {
             "status": "error",
             "filename": file_path,
-            "error_msg": f"Exception during parsing: {type(e).__name__} - {e}",
+            "error_msg": (
+                f"Exception during parsing: {type(error).__name__} - {error}"
+            ),
         }
       results.append(file_result)
   return results

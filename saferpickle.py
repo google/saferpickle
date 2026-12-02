@@ -21,6 +21,7 @@ import functools
 import importlib
 import io
 import mmap
+import os
 import pickle
 import pickletools
 import sys
@@ -819,15 +820,51 @@ def _security_scan_internal(
 
 
 _ORIG_METHODS_BEFORE_HOOKING: dict[str, dict[str, Any]] = {}
+_HOOK_STATE: dict[str, Optional[tuple[bool, bool]]] = {"config": None}
 _HOOKING_LOCK = threading.Lock()
+_UNPICKLE_BYPASS_STATE = threading.local()
 _HOOKABLE_MODS: tuple[str, ...] = (
     "_pickle",
-    "joblib",
-    "cloudpickle",
-    "torch",
     "pickle",
     "dill",
+    "dill._dill",
+    "dill.session",
+    "joblib",
+    "joblib.numpy_pickle",
+    "cloudpickle",
+    "torch",
+    "torch.serialization",
 )
+_BASE_LOADER_SPECS: tuple[tuple[str, bool, str], ...] = (
+    ("load", True, ""),
+    ("loads", False, ""),
+    ("load_module", True, "load_module"),
+    ("load_session", True, "load_session"),
+    ("load_module_asdict", True, "load_module_asdict"),
+)
+_DILL_SESSION_FUNCS: frozenset[str] = frozenset({
+    "load_session",
+    "load_module",
+    "load_module_asdict",
+})
+_FIRST_ARG_KWARG_NAMES: tuple[str, ...] = (
+    "filename",
+    "f",
+    "file",
+    "str",
+    "data",
+)
+
+
+@contextlib.contextmanager
+def _bypass_unpickle_hooks() -> Iterator[None]:
+  """Temporarily bypasses nested SaferPickle hooks on the current thread."""
+  previous_bypass = getattr(_UNPICKLE_BYPASS_STATE, "active", False)
+  _UNPICKLE_BYPASS_STATE.active = True
+  try:
+    yield
+  finally:
+    _UNPICKLE_BYPASS_STATE.active = previous_bypass
 
 
 def _report_or_raise(
@@ -839,85 +876,40 @@ def _report_or_raise(
   """Logs `message` in report-only mode or raises `exc_type(message)`."""
   if report_only:
     logging_function = logging.info if log_info else logging.error
-    logging_function(message)
+    logging_function("%s", message)
     return
   raise exc_type(message)
 
 
-def _scan_or_report(
-    scan_fn: Callable[..., Any],
-    fallback: Any,
-    report_only: bool,
-    log_info: bool,
-    *args: Any,
-    **kwargs: Any,
-) -> Any:
-  """Runs `scan_fn`; report-only mode logs scanner errors and returns `fallback`."""
-  try:
-    return scan_fn(*args, **kwargs)
-  except Exception as exc:  # pylint: disable=broad-exception-caught
-    # Report-only mode must never block a load, even when the scanner fails.
-    if not report_only:
-      raise
-    logging_function = logging.info if log_info else logging.error
-    logging_function("Security scan failed: %s", exc)
-    return fallback
-
-
-def _advance_non_archive_source(source: bytes | IO[bytes]) -> bytes | IO[bytes]:
-  """Advances past any non-pickle prefix bytes on non-archive inputs."""
-  if archives.detect_archive_type(source) is not None:
-    return source
-
-  if isinstance(source, bytes):
-    start_offset = archives.find_pickle_start_offset(source)
-    return source[start_offset:] if start_offset > 0 else source
-
-  current_pos = archives.get_stream_pos(source)
-  if current_pos is None:
-    return source
-  try:
-    start_offset = archives.find_pickle_start_offset(source)
-    if start_offset > 0:
-      archives.safe_seek(source, current_pos + start_offset)
-    else:
-      archives.safe_seek(source, current_pos)
-  except (OSError, AttributeError, io.UnsupportedOperation):
-    pass
-  return source
-
-
-def _scan_and_load(
-    pickle_file_or_bytes: io.IOBase | bytes,
+def _enforce_scan_policy(
+    scan_source: Any,
     allow_unsafe: bool,
     strict_check: bool,
     report_only: bool,
     force_scan: bool,
-    hooked_mod_name: str,
-    is_load: bool,
     log_info: bool,
     check_magic_bytes: bool = True,
-    *args: Any,
-    **kwargs: Any,
-):
-  """Internal helper to scan and load pickle data."""
-  if is_load:
-    if not isinstance(pickle_file_or_bytes, io.IOBase):
-      raise TypeError("pickle_file_or_bytes must be IOBase when is_load=True")
-    normalized = archives.ensure_seekable_stream(pickle_file_or_bytes)
-    scan_source = _advance_non_archive_source(normalized)
-  else:
-    if not isinstance(pickle_file_or_bytes, bytes):
-      raise TypeError("pickle_file_or_bytes must be bytes when is_load=False")
-    scan_source = _advance_non_archive_source(pickle_file_or_bytes)
+) -> None:
+  """Executes the configured SaferPickle scan policy on `scan_source`.
 
-  loader_mod = utils.get_copied_module(hooked_mod_name or "_pickle")
-  load_func = (
-      loader_mod.load  # pyrefly: ignore[missing-attribute]
-      if is_load
-      else loader_mod.loads  # pyrefly: ignore[missing-attribute]
-  )
+  Args:
+    scan_source: Pickle byte buffer or seekable binary stream to scan.
+    allow_unsafe: Whether to bypass security scanning and allow unsafe payloads.
+    strict_check: Whether to enforce strict allow-only security scanning.
+    report_only: Whether to log violations instead of raising exceptions.
+    force_scan: Whether to scan inputs even if they fail magic-byte detection.
+    log_info: Whether to log `report_only` findings at `INFO` instead of
+      `ERROR`.
+    check_magic_bytes: Whether to enable magic-byte fast rejection.
 
+  Raises:
+    IllegalArgumentCombinationError: If both `strict_check` and
+      `allow_unsafe` are True and `report_only` is False.
+    StrictCheckError: If `strict_check` is True, the scan fails, and
+      `report_only` is False.
+    UnsafePickleDetectedError: If `security_scan` detects unsafe or suspicious
+      symbols and `report_only` is False.
+  """
   if strict_check and allow_unsafe:
     _report_or_raise(
         IllegalArgumentCombinationError,
@@ -929,66 +921,292 @@ def _scan_and_load(
   if allow_unsafe and not strict_check:
     if report_only:
       logging.info("Loading pickle file with allow_unsafe set to True.")
-  elif strict_check and not allow_unsafe:
-    if _scan_or_report(
-        strict_security_scan, False, report_only, log_info, scan_source
-    ):
-      _report_or_raise(
-          StrictCheckError,
-          "Pickle file failed strict security check.",
-          report_only,
-          log_info,
-      )
-  else:
-    scan_scores = _scan_or_report(
-        security_scan,
-        {"unsafe": 0, "suspicious": 0, "unknown": 0},
-        report_only,
-        log_info,
-        scan_source,
-        force_scan=force_scan,
-        check_magic_bytes=check_magic_bytes,
-    )
-    if scan_scores["unsafe"] > 0:
-      _report_or_raise(
-          UnsafePickleDetectedError,
-          constants.ERROR_STRING.substitute(
-              classification=utils.Classification.UNSAFE.value
-          ),
-          report_only,
-          log_info,
-      )
-    elif scan_scores["suspicious"] > 0:
-      _report_or_raise(
-          UnsafePickleDetectedError,
-          constants.ERROR_STRING.substitute(
-              classification=utils.Classification.SUSPICIOUS.value
-          ),
-          report_only,
-          log_info,
-      )
-    elif report_only:
-      logging.info("Loading safe pickle file")
-      if scan_scores["unknown"] > 0:
-        logging.warning(
-            "SaferPickle: File contains %d unknown items that were ignored.",
-            scan_scores["unknown"],
-        )
+    return
 
   try:
-    return load_func(scan_source, *args, **kwargs)
-  except (
-      AttributeError,
-      pickle.UnpicklingError,
-      EOFError,
-      ImportError,
-  ) as exc:
-    logging.debug(
-        "Safe pickle failed to load due to environmental constraints: %s",
-        exc,
-        exc_info=True,
+    if strict_check and not allow_unsafe:
+      if strict_security_scan(scan_source):
+        _report_or_raise(
+            StrictCheckError,
+            "Pickle file failed strict security check.",
+            report_only,
+            log_info,
+        )
+      return
+
+    # Bytes headed to an unpickler are always scanned; the pickle-detection
+    # heuristic only triages archive members and offline scans.
+    is_bare_payload = (
+        bool(archives.peek_bytes(scan_source, 1))
+        and archives.detect_archive_type(scan_source) is None
     )
-    raise
+    scan_scores = security_scan(
+        scan_source,
+        force_scan=force_scan or is_bare_payload,
+        check_magic_bytes=check_magic_bytes,
+    )
+    for key, cls in (
+        ("unsafe", utils.Classification.UNSAFE),
+        ("suspicious", utils.Classification.SUSPICIOUS),
+    ):
+      if scan_scores[key] > 0:
+        _report_or_raise(
+            UnsafePickleDetectedError,
+            constants.ERROR_STRING.substitute(classification=cls.value),
+            report_only,
+            log_info,
+        )
+        return
+  except Exception as exc:  # pylint: disable=broad-exception-caught
+    # Report-only mode must never block a load, even when the scanner fails.
+    if not report_only:
+      raise
+    _report_or_raise(
+        UnsafePickleDetectedError,
+        f"Security scan failed: {exc}",
+        report_only,
+        log_info,
+    )
+    return
+
+  if report_only:
+    logging.info("Loading safe pickle file")
+    if scan_scores["unknown"] > 0:
+      logging.warning(
+          "SaferPickle: File contains %d unknown items that were ignored.",
+          scan_scores["unknown"],
+      )
+
+
+def _prepare_stream_for_scan_and_load(pickle_file: Any) -> Any:
+  """Normalizes `pickle_file` to a seekable stream at the pickle start."""
+  pickle_file = archives.ensure_seekable_stream(pickle_file)
+  current_pos = archives.get_stream_pos(pickle_file)
+  if (
+      current_pos is not None
+      and archives.detect_archive_type(pickle_file) is None
+  ):
+    start_offset = archives.find_pickle_start_offset(pickle_file)
+    if start_offset > 0:
+      archives.safe_seek(pickle_file, current_pos + start_offset)
+  return pickle_file
+
+
+def _scan_and_load(
+    pickle_file_or_bytes: Any,
+    allow_unsafe: bool,
+    strict_check: bool,
+    report_only: bool,
+    force_scan: bool,
+    hooked_mod_name: str,
+    is_load: bool,
+    log_info: bool,
+    check_magic_bytes: bool = True,
+    *args: Any,
+    hooked_func_name: str = "",
+    input_kwarg_name: Optional[str] = None,
+    has_explicit_input: bool = True,
+    **kwargs: Any,
+):
+  """Scans pickle data under the configured policy before deserializing it.
+
+  Args:
+    pickle_file_or_bytes: File path, binary stream, or byte buffer to load.
+    allow_unsafe: Whether to allow unsafe payloads without scanning.
+    strict_check: Whether to enforce strict allow-only scanning.
+    report_only: Whether to log violations instead of raising exceptions.
+    force_scan: Whether to scan inputs that do not match pickle headers.
+    hooked_mod_name: Name of the underlying module providing the loader.
+    is_load: True when called from a stream/path `load` entrypoint.
+    log_info: Whether `report_only` findings log at `INFO` rather than `ERROR`.
+    check_magic_bytes: Whether to enable magic-byte fast rejection.
+    *args: Additional positional arguments forwarded to `load_func`.
+    hooked_func_name: Explicit attribute name on `loader_mod`, if non-default.
+    input_kwarg_name: Keyword name if the first argument was passed by keyword.
+    has_explicit_input: False when an optional-arg loader was called without an
+      explicit filename.
+    **kwargs: Additional keyword arguments forwarded to `load_func`.
+
+  Returns:
+    The deserialized Python object returned by `load_func`.
+  """
+  loader_mod = utils.get_copied_module(hooked_mod_name or "_pickle")
+  resolved_func_name = hooked_func_name or ("load" if is_load else "loads")
+  load_func = getattr(loader_mod, resolved_func_name)
+
+  bypass_active = getattr(_UNPICKLE_BYPASS_STATE, "active", False)
+  allow_without_scan = allow_unsafe and not strict_check
+  is_torch_safetensors = (
+      is_load
+      and hooked_mod_name in ("torch", "torch.serialization")
+      and isinstance(pickle_file_or_bytes, (str, os.PathLike))
+      and str(os.fspath(pickle_file_or_bytes)).endswith(".safetensors")
+  )
+  skip_scan = bypass_active or allow_without_scan or is_torch_safetensors
+
+  loaded_input: Any = pickle_file_or_bytes
+  if not skip_scan:
+    with contextlib.ExitStack() as scan_stack:
+      if is_load:
+        scan_path: Optional[str] = None
+        if isinstance(pickle_file_or_bytes, (str, os.PathLike)):
+          scan_path = os.fspath(pickle_file_or_bytes)
+        elif (
+            pickle_file_or_bytes is None
+            and hooked_func_name in _DILL_SESSION_FUNCS
+        ):
+          dill_session_mod = importlib.import_module("dill.session")
+          scan_path = os.path.join(
+              os.fspath(dill_session_mod.TEMPDIR), "session.pkl"
+          )
+
+        if scan_path is not None:
+          file_handle = scan_stack.enter_context(gfile.Open(scan_path, "rb"))
+          scan_source = _prepare_stream_for_scan_and_load(file_handle)
+        elif hasattr(pickle_file_or_bytes, "read"):
+          loaded_input = _prepare_stream_for_scan_and_load(pickle_file_or_bytes)
+          scan_source = loaded_input
+        else:
+          raise TypeError(
+              "pickle_file_or_bytes must be IOBase when is_load=True"
+          )
+      else:
+        if isinstance(pickle_file_or_bytes, (bytearray, memoryview)):
+          data_bytes = bytes(pickle_file_or_bytes)
+        elif isinstance(pickle_file_or_bytes, bytes):
+          data_bytes = pickle_file_or_bytes
+        else:
+          raise TypeError(
+              "pickle_file_or_bytes must be bytes when is_load=False"
+          )
+
+        if archives.detect_archive_type(data_bytes) is None:
+          start_offset = archives.find_pickle_start_offset(data_bytes)
+          if start_offset > 0:
+            data_bytes = data_bytes[start_offset:]
+        loaded_input = data_bytes
+        scan_source = data_bytes
+
+      _enforce_scan_policy(
+          scan_source,
+          allow_unsafe=allow_unsafe,
+          strict_check=strict_check,
+          report_only=report_only,
+          force_scan=force_scan,
+          log_info=log_info,
+          check_magic_bytes=check_magic_bytes,
+      )
+  elif not bypass_active and allow_without_scan and report_only:
+    logging.info("Loading pickle file with allow_unsafe set to True.")
+
+  if input_kwarg_name is not None:
+    call_args = args
+    call_kwargs = {**kwargs, input_kwarg_name: loaded_input}
+  elif has_explicit_input:
+    call_args = (loaded_input, *args)
+    call_kwargs = kwargs
+  else:
+    call_args = args
+    call_kwargs = kwargs
+
+  with _bypass_unpickle_hooks():
+    try:
+      return load_func(*call_args, **call_kwargs)
+    except (
+        AttributeError,
+        pickle.UnpicklingError,
+        EOFError,
+        ImportError,
+    ) as exc:
+      logging.debug(
+          "Safe pickle failed to load due to environmental constraints: %s",
+          exc,
+          exc_info=True,
+      )
+      raise
+
+
+def _make_hooked_unpickler_class(
+    original_unpickler_cls: type[Any],
+    *,
+    force_report_only: bool = False,
+    default_log_info: bool = False,
+) -> type[Any]:
+  """Creates a hooked `Unpickler` subclass wrapping `original_unpickler_cls`.
+
+  Args:
+    original_unpickler_cls: The original `Unpickler` class from `pickle`,
+      `_pickle`, `dill`, or `cloudpickle`.
+    force_report_only: Whether to force `report_only=True` on all instances of
+      the returned class.
+    default_log_info: Default value for the `log_info` flag on instances of the
+      returned class.
+
+  Returns:
+    A `_HookedUnpickler` subclass that scans streams prior to unpickling.
+  """
+
+  class _HookedUnpickler(original_unpickler_cls):
+    """Hooked Unpickler subclass enforcing security scans before load()."""
+
+    def __init__(
+        self,
+        file: Any,
+        *args: Any,
+        allow_unsafe: bool = False,
+        strict_check: bool = False,
+        report_only: bool = False,
+        force_scan: bool = False,
+        log_info: bool = default_log_info,
+        check_magic_bytes: bool = True,
+        **kwargs: Any,
+    ):
+      should_prepare_stream = (
+          hasattr(file, "read")
+          and not getattr(_UNPICKLE_BYPASS_STATE, "active", False)
+          and not (allow_unsafe and not strict_check)
+      )
+      if should_prepare_stream:
+        prepared_file = _prepare_stream_for_scan_and_load(file)
+      else:
+        prepared_file = file
+
+      # Call original_unpickler_cls directly (not super()): pre-existing
+      # subclasses like joblib.NumpyUnpickler invoke Unpickler.__init__(self,
+      # ...) after hooking without inheriting from _HookedUnpickler.
+      original_unpickler_cls.__init__(self, prepared_file, *args, **kwargs)
+      self.file = prepared_file
+      self._sp_file = prepared_file
+      self._sp_allow_unsafe = allow_unsafe
+      self._sp_strict_check = strict_check
+      self._sp_report_only = True if force_report_only else report_only
+      self._sp_force_scan = force_scan
+      self._sp_log_info = log_info
+      self._sp_check_magic_bytes = check_magic_bytes
+
+    def load(self) -> Any:
+      """Enforces the SaferPickle scan policy on the stream before unpickling."""
+      if getattr(_UNPICKLE_BYPASS_STATE, "active", False):
+        return original_unpickler_cls.load(self)
+
+      current_pos = archives.get_stream_pos(self._sp_file)
+      try:
+        _enforce_scan_policy(
+            self._sp_file,
+            allow_unsafe=self._sp_allow_unsafe,
+            strict_check=self._sp_strict_check,
+            report_only=self._sp_report_only,
+            force_scan=self._sp_force_scan,
+            log_info=self._sp_log_info,
+            check_magic_bytes=self._sp_check_magic_bytes,
+        )
+      finally:
+        archives.safe_seek(self._sp_file, current_pos)
+
+      with _bypass_unpickle_hooks():
+        return original_unpickler_cls.load(self)  # pylint: disable=g-unsafe-pickle-load
+
+  return _HookedUnpickler
 
 
 def hook_pickle(
@@ -999,32 +1217,56 @@ def hook_pickle(
   """Hooks pickle-like libraries to run SaferPickle before deserializing."""
   config.set_config_path(config_path)
 
-  def _make_hook(hooked_mod_name: str, *, is_load: bool) -> Callable[..., Any]:
-    def _hooked_loader(
-        pickle_input: Any,
-        allow_unsafe: bool = False,
-        strict_check: bool = False,
-        report_only: bool = False,
-        force_scan: bool = False,
-        check_magic_bytes: bool = True,
-        *args: Any,
-        **kwargs: Any,
-    ) -> Any:
-      return _scan_and_load(
-          pickle_input,
-          allow_unsafe,
-          strict_check,
-          True if force_report_only else report_only,
-          force_scan,
-          hooked_mod_name,
-          is_load,
-          log_info,
-          check_magic_bytes,
-          *args,
-          **kwargs,
-      )
+  def _hooked_loader(
+      *args: Any,
+      allow_unsafe: bool = False,
+      strict_check: bool = False,
+      report_only: bool = False,
+      force_scan: bool = False,
+      hooked_mod_name: str = "",
+      check_magic_bytes: bool = True,
+      _is_load: bool = True,
+      _hooked_func_name: str = "",
+      **kwargs: Any,
+  ) -> Any:
+    input_kwarg_name: Optional[str] = None
+    has_explicit_input = True
+    if args:
+      pickle_input = args[0]
+      forwarded_args = args[1:]
+    else:
+      forwarded_args = ()
+      pickle_input = None
+      for candidate_key in _FIRST_ARG_KWARG_NAMES:
+        if candidate_key in kwargs:
+          input_kwarg_name = candidate_key
+          pickle_input = kwargs.pop(candidate_key)
+          break
 
-    return _hooked_loader
+      if input_kwarg_name is None:
+        if _hooked_func_name in _DILL_SESSION_FUNCS:
+          has_explicit_input = False
+        else:
+          loader_mod = utils.get_copied_module(hooked_mod_name or "_pickle")
+          resolved_name = _hooked_func_name or ("load" if _is_load else "loads")
+          return getattr(loader_mod, resolved_name)(**kwargs)
+
+    return _scan_and_load(
+        pickle_input,
+        allow_unsafe,
+        strict_check,
+        True if force_report_only else report_only,
+        force_scan,
+        hooked_mod_name,
+        _is_load,
+        log_info,
+        check_magic_bytes,
+        *forwarded_args,
+        hooked_func_name=_hooked_func_name,
+        input_kwarg_name=input_kwarg_name,
+        has_explicit_input=has_explicit_input,
+        **kwargs,
+    )
 
   for hookable_mod in _HOOKABLE_MODS:
     try:
@@ -1039,14 +1281,32 @@ def hook_pickle(
       if hookable_mod not in _ORIG_METHODS_BEFORE_HOOKING:
         _ORIG_METHODS_BEFORE_HOOKING[hookable_mod] = {}
 
-      load_hook = _make_hook(hookable_mod, is_load=True)
-      loads_hook = _make_hook(hookable_mod, is_load=False)
-      methods_to_patch = {
-          "load": load_hook,
-          "_load": load_hook,
-          "loads": loads_hook,
-          "_loads": loads_hook,
+      loader_specs = list(_BASE_LOADER_SPECS)
+      if hookable_mod not in ("torch", "torch.serialization"):
+        loader_specs.extend([("_load", True, ""), ("_loads", False, "")])
+
+      methods_to_patch: dict[str, Any] = {
+          attr_name: functools.partial(
+              _hooked_loader,
+              hooked_mod_name=hookable_mod,
+              _is_load=is_load,
+              _hooked_func_name=func_name,
+          )
+          for attr_name, is_load, func_name in loader_specs
       }
+
+      for unpickler_attr in ("Unpickler", "_Unpickler"):
+        if hasattr(module, unpickler_attr):
+          original_attr = _ORIG_METHODS_BEFORE_HOOKING[hookable_mod].get(
+              unpickler_attr, getattr(module, unpickler_attr)
+          )
+          if isinstance(original_attr, type):
+            methods_to_patch[unpickler_attr] = _make_hooked_unpickler_class(
+                original_attr,
+                force_report_only=force_report_only,
+                default_log_info=log_info,
+            )
+
       for method_name, custom_func in methods_to_patch.items():
         if hasattr(module, method_name):
           if method_name not in _ORIG_METHODS_BEFORE_HOOKING[hookable_mod]:
@@ -1054,6 +1314,9 @@ def hook_pickle(
                 module, method_name
             )
           setattr(module, method_name, custom_func)
+
+  with _HOOKING_LOCK:
+    _HOOK_STATE["config"] = (force_report_only, log_info)
 
 
 @contextlib.contextmanager
@@ -1070,13 +1333,31 @@ def hook_pickle_libs(
         reporting.
       config_path: Optional path to a JSON config file for the allow-list.
   """
+  previous_config_path = config.get_config_path()
+  with _HOOKING_LOCK:
+    previous_hook_config = _HOOK_STATE["config"]
+
+  effective_config_path = (
+      config_path if config_path is not None else previous_config_path
+  )
   hook_pickle(
-      force_report_only=report_only, log_info=log_info, config_path=config_path
+      force_report_only=report_only,
+      log_info=log_info,
+      config_path=effective_config_path,
   )
   try:
     yield
   finally:
-    unhook_pickle()
+    if previous_hook_config is None:
+      unhook_pickle()
+      config.set_config_path(previous_config_path)
+    else:
+      prev_report_only, prev_log_info = previous_hook_config
+      hook_pickle(
+          force_report_only=prev_report_only,
+          log_info=prev_log_info,
+          config_path=previous_config_path,
+      )
 
 
 def unhook_pickle() -> None:
@@ -1093,17 +1374,18 @@ def unhook_pickle() -> None:
         continue
     # Empty stored methods to avoid re-unhooking on a second unhook call
     _ORIG_METHODS_BEFORE_HOOKING.clear()
+    _HOOK_STATE["config"] = None
 
 
 def load(
     pickle_file: Any,
+    *args: Any,
     allow_unsafe: bool = False,
     strict_check: bool = False,
     report_only: bool = False,
     force_scan: bool = False,
     log_info: bool = False,
     check_magic_bytes: bool = True,
-    *args: Any,
     **kwargs: Any,
 ) -> Any:
   """Custom load function to security scan before loading pickle files.
@@ -1113,6 +1395,7 @@ def load(
 
   Args:
     pickle_file: The pickle file to load.
+    *args: Additional arguments to pass to torch.load.
     allow_unsafe: If True, allow unsafe pickle files to be loaded.
     strict_check: If True, perform a strict security check on the pickle file.
     report_only: If True, only report errors and do not raise them.
@@ -1120,7 +1403,6 @@ def load(
     log_info: If True, use logging.info instead of logging.error for reporting.
     check_magic_bytes: Whether to perform magic byte checks to fast path reject
       files.
-    *args: Additional arguments to pass to torch.load.
     **kwargs: Additional keyword arguments to pass to torch.load.
 
   Returns:
@@ -1144,47 +1426,54 @@ def load(
   )
 
 
-class Unpickler(pickle.Unpickler):
-  """Custom unpickler class to security scan before unpickling."""
+def loads(
+    pickle_bytes: bytes,
+    *args: Any,
+    allow_unsafe: bool = False,
+    strict_check: bool = False,
+    report_only: bool = False,
+    force_scan: bool = False,
+    log_info: bool = False,
+    check_magic_bytes: bool = True,
+    **kwargs: Any,
+) -> Any:
+  """Scans a pickle byte buffer for security risks before deserializing it.
 
-  def __init__(
-      self,
-      file: Any,
-      allow_unsafe: bool = False,
-      strict_check: bool = False,
-      report_only: bool = False,
-      force_scan: bool = False,
-      log_info: bool = False,
-      check_magic_bytes: bool = True,
-      *args: Any,
-      **kwargs: Any,
-  ):
-    super().__init__(file, *args, **kwargs)
-    self.file = file
-    self.args = args
-    self.kwargs = kwargs
-    self._allow_unsafe = allow_unsafe
-    self._strict_check = strict_check
-    self._report_only = report_only
-    self._force_scan = force_scan
-    self._log_info = log_info
-    self._check_magic_bytes = check_magic_bytes
+  Validates `pickle_bytes` using the configured SaferPickle scan policy and,
+  if permitted, deserializes the payload using an unhooked copy of
+  `_pickle.loads`.
 
-  def load(self) -> Any:
-    """Security scan before loading pickle files."""
-    return _scan_and_load(
-        self.file,
-        self._allow_unsafe,
-        self._strict_check,
-        self._report_only,
-        self._force_scan,
-        "pickle",
-        True,
-        self._log_info,
-        self._check_magic_bytes,
-        *self.args,
-        **self.kwargs,
-    )
+  Args:
+    pickle_bytes: Raw pickle bytecode to scan and deserialize.
+    *args: Additional positional arguments forwarded to `_pickle.loads`.
+    allow_unsafe: Whether to bypass security scanning and allow unsafe payloads.
+    strict_check: Whether to enforce strict allow-only security scanning.
+    report_only: Whether to log violations instead of raising exceptions.
+    force_scan: Whether to force scanning even if magic-byte detection fails.
+    log_info: Whether to log `report_only` findings at `INFO` instead of
+      `ERROR`.
+    check_magic_bytes: Whether to enable magic-byte fast rejection.
+    **kwargs: Additional keyword arguments forwarded to `_pickle.loads`.
+
+  Returns:
+    The deserialized Python object produced from `pickle_bytes`.
+  """
+  return _scan_and_load(
+      pickle_bytes,
+      allow_unsafe,
+      strict_check,
+      report_only,
+      force_scan,
+      "_pickle",
+      False,
+      log_info,
+      check_magic_bytes,
+      *args,
+      **kwargs,
+  )
+
+
+Unpickler = _make_hooked_unpickler_class(pickle.Unpickler)
 
 
 if __name__ == "__main__":
